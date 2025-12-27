@@ -21,4 +21,11 @@
 #endif
 #cmakedefine BRPC_WITH_GLOG @WITH_GLOG_VAL@
 
+#ifdef BRPC_WITH_LIBURING
+#undef BRPC_WITH_LIBURING
+#endif
+#ifndef BRPC_WITH_LIBURING
+#define BRPC_WITH_LIBURING @WITH_LIBURING_VAL@
+#endif
+
 #endif  // BUTIL_CONFIG_H

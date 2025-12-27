@@ -498,6 +498,9 @@ Socket::Socket(Forbidden f)
 }
 
 Socket::~Socket() {
+#if BRPC_WITH_LIBURING && defined(OS_LINUX)
+    _clear_iouring_recv_queue();
+#endif
     pthread_mutex_destroy(&_id_wait_list_mutex);
     bthread::butex_destroy(_epollout_butex);
 }
@@ -730,6 +733,12 @@ int Socket::OnCreated(const SocketOptions& options) {
     _remote_side = options.remote_side;
     _local_side = butil::EndPoint();
     _on_edge_triggered_events = options.on_edge_triggered_events;
+#if BRPC_WITH_LIBURING && defined(OS_LINUX)
+    // Only sockets driven by InputMessenger::OnNewMessages are eligible.
+    // The actual enablement is decided by io_uring EventDispatcher at AddConsumer time.
+    _iouring_async_recv_candidate = (_on_edge_triggered_events == InputMessenger::GetOnNewMessagesCallback());
+    _iouring_async_recv_enabled.store(false, butil::memory_order_relaxed);
+#endif
     _user = options.user;
     _conn = options.conn;
     _app_connect = options.app_connect;
@@ -2138,6 +2147,16 @@ ssize_t Socket::DoRead(size_t size_hint) {
             return -1;
         }
         CHECK(_rdma_state == RDMA_OFF);
+#if BRPC_WITH_LIBURING && defined(OS_LINUX)
+        if (_iouring_async_recv_enabled.load(butil::memory_order_relaxed)) {
+            // Prefer data already received by io_uring async recv.
+            ssize_t nr = _do_read_from_iouring_queue(size_hint);
+            if (nr != -1 || errno != EAGAIN) {
+                return nr;
+            }
+            // Queue empty: fall back to regular read to keep robustness.
+        }
+#endif
         return _read_buf.append_from_file_descriptor(fd(), size_hint);
     }
 
@@ -2183,6 +2202,68 @@ ssize_t Socket::DoRead(size_t size_hint) {
     }
     return nr;
 }
+
+#if BRPC_WITH_LIBURING && defined(OS_LINUX)
+static void FreeIouringRecvBuf(void* p) {
+    ::free(p);
+}
+
+// Static method to get the push function for this socket
+// This allows io_uring to call the push method without circular dependency
+brpc::Socket::PushIouringRecvFunc brpc::Socket::GetPushIouringRecvFunc(void* socket_ptr) {
+    Socket* socket = static_cast<Socket*>(socket_ptr);
+    if (socket && socket->_iouring_async_recv_enabled.load(butil::memory_order_relaxed)) {
+        return reinterpret_cast<PushIouringRecvFunc>(&Socket::_push_iouring_recv);
+    }
+    return nullptr;
+}
+
+void Socket::_push_iouring_recv(void* buf, uint32_t len, int err) {
+    IouringRecvItem item;
+    item.buf = buf;
+    item.len = len;
+    item.err = err;
+    _iouring_recv_queue.Enqueue(std::move(item));
+}
+
+ssize_t Socket::_do_read_from_iouring_queue(size_t /*size_hint*/) {
+    IouringRecvItem item;
+    if (!_iouring_recv_queue.Dequeue(item)) {
+        errno = EAGAIN;
+        return -1;
+    }
+    if (item.err != 0) {
+        if (item.buf) {
+            FreeIouringRecvBuf(item.buf);
+        }
+        errno = item.err;
+        return -1;
+    }
+    if (item.len == 0) {
+        // EOF. Buffer should be NULL, but free defensively.
+        if (item.buf) {
+            FreeIouringRecvBuf(item.buf);
+        }
+        return 0;
+    }
+    if (_read_buf.append_user_data(item.buf, item.len, FreeIouringRecvBuf) != 0) {
+        // append_user_data failed, take ownership back.
+        FreeIouringRecvBuf(item.buf);
+        errno = ENOMEM;
+        return -1;
+    }
+    return (ssize_t)item.len;
+}
+
+void Socket::_clear_iouring_recv_queue() {
+    IouringRecvItem item;
+    while (_iouring_recv_queue.Dequeue(item)) {
+        if (item.buf) {
+            FreeIouringRecvBuf(item.buf);
+        }
+    }
+}
+#endif
 
 int Socket::FightAuthentication(int* auth_error) {
     // Use relaxed fence since `bthread_id_trylock' ensures thread safety

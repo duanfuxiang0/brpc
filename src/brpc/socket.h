@@ -28,6 +28,7 @@
 #include "butil/macros.h"                       // DISALLOW_COPY_AND_ASSIGN
 #include "butil/endpoint.h"                     // butil::EndPoint
 #include "butil/resource_pool.h"                // butil::ResourceId
+#include "butil/containers/mpsc_queue.h"        // butil::MPSCQueue (io_uring async recv)
 #include "bthread/butex.h"                      // butex_create_checked
 #include "brpc/authenticator.h"           // Authenticator
 #include "brpc/errno.pb.h"                // EFAILEDSOCKET
@@ -952,6 +953,43 @@ private:
 
     // Butex to wait for EPOLLOUT event
     butil::atomic<int>* _epollout_butex;
+
+#if BRPC_WITH_LIBURING && defined(OS_LINUX)
+    // Interface for io_uring to push received data to Socket
+    // This is defined here to avoid circular dependency between socket.h and event_dispatcher.h
+    struct IouringRecvItem {
+        void* buf{NULL};      // malloc()ed buffer, owned by consumer after dequeue
+        uint32_t len{0};      // bytes valid in buf; len==0 && err==0 means EOF
+        int err{0};           // errno value when len==0 and err!=0
+    };
+    
+    // Function pointer type for pushing recv data from io_uring
+    // Socket implements this and passes it to io_uring via a setter
+    typedef void (*PushIouringRecvFunc)(void* socket_ptr, void* buf, uint32_t len, int err);
+    
+    // Static method to get the push function pointer for a given Socket instance
+    // Returns the function pointer that should be used to push recv data to this socket
+    // or NULL if the socket doesn't support async recv
+    static PushIouringRecvFunc GetPushIouringRecvFunc(void* socket_ptr);
+
+    // Candidate means this socket's read loop is driven by InputMessenger::OnNewMessages.
+    // This is set in Socket::OnCreated() where InputMessenger is visible.
+    bool _iouring_async_recv_candidate{false};
+
+    // Enabled is toggled by io_uring EventDispatcher when it decides to use async recv.
+    butil::atomic<bool> _iouring_async_recv_enabled{false};
+
+    // Queue from io_uring completion thread to the Socket reader bthread.
+    // Producer: io_uring dispatcher thread; consumer: Socket::DoRead() caller.
+    butil::MPSCQueue<IouringRecvItem> _iouring_recv_queue;
+
+    // Called by io_uring dispatcher (friend) to pass recv completions.
+    void _push_iouring_recv(void* buf, uint32_t len, int err);
+    // Try to read from io_uring recv queue into _read_buf, returns like read().
+    ssize_t _do_read_from_iouring_queue(size_t size_hint);
+    // Drain queued recv buffers (e.g., on destruction).
+    void _clear_iouring_recv_queue();
+#endif
 
     // Storing data that are not flushed into `fd' yet.
     butil::atomic<WriteRequest*> _write_head;

@@ -105,6 +105,12 @@ public:
     // Channel nor Server. 
     int AddNonProtocolHandler(const InputMessageHandler& handler);
 
+    // Get the OnNewMessages callback function pointer for comparison.
+    // This is needed by Socket to check if a socket is eligible for io_uring async recv.
+    static void (*GetOnNewMessagesCallback())(Socket*) {
+        return OnNewMessages;
+    }
+
 protected:
     // Load data from m->fd() into m->read_buf, cut off new messages and
     // call callbacks.

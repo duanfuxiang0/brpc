@@ -30,6 +30,7 @@ option(WITH_RDMA "With RDMA" OFF)
 option(WITH_DEBUG_BTHREAD_SCHE_SAFETY "With debugging bthread sche safety" OFF)
 option(WITH_DEBUG_LOCK "With debugging lock" OFF)
 option(WITH_ASAN "With AddressSanitizer" OFF)
+option(WITH_LIBURING "With io_uring support" ON)
 option(BUILD_UNIT_TESTS "Whether to build unit tests" OFF)
 option(BUILD_FUZZ_TESTS "Whether to build fuzz tests" OFF)
 option(BUILD_BRPC_TOOLS "Whether to build brpc tools" ON)
@@ -109,17 +110,24 @@ if(WITH_DEBUG_BTHREAD_SCHE_SAFETY)
     set(WITH_DEBUG_BTHREAD_SCHE_SAFETY_VAL "1")
 endif()
 
+set(WITH_LIBURING_VAL "0")
+if(WITH_LIBURING)
+    set(WITH_LIBURING_VAL "1")
+endif()
+
 include(GNUInstallDirs)
 
-configure_file(${PROJECT_SOURCE_DIR}/config.h.in ${PROJECT_SOURCE_DIR}/src/butil/config.h @ONLY)
+# Generate config.h to build directory (not source directory)
+configure_file(${PROJECT_SOURCE_DIR}/config.h.in ${CMAKE_CURRENT_BINARY_DIR}/butil/config.h)
 
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
 find_package(GFLAGS REQUIRED)
 
+# Build directory first so generated config.h takes precedence
 include_directories(
-    ${PROJECT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_BINARY_DIR}
+    ${PROJECT_SOURCE_DIR}/src
 )
 
 execute_process(
@@ -136,7 +144,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     set(CMAKE_CPP_FLAGS "${CMAKE_CPP_FLAGS} -Wno-deprecated-declarations -Wno-inconsistent-missing-override")
 endif()
 
-set(CMAKE_CPP_FLAGS "${CMAKE_CPP_FLAGS} ${DEFINE_CLOCK_GETTIME} -DBRPC_WITH_GLOG=${WITH_GLOG_VAL} -DBRPC_WITH_RDMA=${WITH_RDMA_VAL} -DBRPC_DEBUG_BTHREAD_SCHE_SAFETY=${WITH_DEBUG_BTHREAD_SCHE_SAFETY_VAL} -DBRPC_DEBUG_LOCK=${WITH_DEBUG_LOCK_VAL}")
+set(CMAKE_CPP_FLAGS "${CMAKE_CPP_FLAGS} ${DEFINE_CLOCK_GETTIME} -DBRPC_WITH_GLOG=${WITH_GLOG_VAL} -DBRPC_WITH_RDMA=${WITH_RDMA_VAL} -DBRPC_DEBUG_BTHREAD_SCHE_SAFETY=${WITH_DEBUG_BTHREAD_SCHE_SAFETY_VAL} -DBRPC_DEBUG_LOCK=${WITH_DEBUG_LOCK_VAL} -DBRPC_WITH_LIBURING=${WITH_LIBURING_VAL}")
 if (WITH_ASAN)
     set(CMAKE_CPP_FLAGS "${CMAKE_CPP_FLAGS} -fsanitize=address")
     set(CMAKE_C_FLAGS "${CMAKE_CPP_FLAGS} -fsanitize=address")
@@ -270,6 +278,24 @@ if(WITH_RDMA)
     endif()
 endif()
 
+if(WITH_LIBURING)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        message(WARNING "WITH_LIBURING is only supported on Linux. Disabling io_uring support.")
+        set(WITH_LIBURING OFF)
+    else()
+        message("brpc compile with io_uring")
+        find_path(LIBURING_INCLUDE_PATH NAMES liburing.h)
+        find_library(LIBURING_LIB NAMES uring)
+        if((NOT LIBURING_INCLUDE_PATH) OR (NOT LIBURING_LIB))
+            message(FATAL_ERROR "WITH_LIBURING=ON but liburing not found. "
+                             "Please install liburing-dev (Ubuntu/Debian) or liburing-devel (CentOS/RHEL) "
+                             "or use WITH_LIBURING=OFF")
+        endif()
+        include_directories(${LIBURING_INCLUDE_PATH})
+        message(STATUS "Found liburing: ${LIBURING_LIB}")
+    endif()
+endif()
+
 find_library(PROTOC_LIB NAMES protoc)
 if(NOT PROTOC_LIB)
     message(FATAL_ERROR "Fail to find protoc lib")
@@ -320,6 +346,10 @@ endif()
 
 if(WITH_RDMA)
     list(APPEND DYNAMIC_LIB ${RDMA_LIB})
+endif()
+
+if(WITH_LIBURING)
+    list(APPEND DYNAMIC_LIB ${LIBURING_LIB})
 endif()
 
 set(BRPC_PRIVATE_LIBS "-lgflags -lprotobuf -lleveldb -lprotoc -lssl -lcrypto -ldl -lz")
@@ -585,6 +615,10 @@ if(BUILD_BRPC_TOOLS)
     add_subdirectory(tools)
 endif()
 
+# Build io_uring test program if enabled
+# Note: io_uring tests are now in test/brpc_iouring_unittest.cc
+# They will be automatically built via the test/CMakeLists.txt GLOB pattern
+
 file(COPY ${CMAKE_CURRENT_BINARY_DIR}/brpc/
         DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/output/include/brpc/
         FILES_MATCHING
@@ -596,6 +630,10 @@ file(COPY ${PROJECT_SOURCE_DIR}/src/
         FILES_MATCHING
         PATTERN "*.h"
         PATTERN "*.hpp"
+        )
+# Copy generated config.h to output include directory
+file(COPY ${CMAKE_CURRENT_BINARY_DIR}/butil/config.h
+        DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/output/include/butil/
         )
 install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/output/include/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
